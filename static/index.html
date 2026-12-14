@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aria · voice agent test console</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e6e8ee; --dim:#8a92a6; --accent:#5fb3a1; --warn:#e0a458; --bad:#e06c75; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px; display:grid; gap:16px; }
+  h1 { font-size:20px; margin:0; }
+  .sub { color:var(--dim); margin:0; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:#20242e; color:var(--text); cursor:pointer; }
+  button.primary { background:var(--accent); color:#0b0d10; border-color:var(--accent); font-weight:600; }
+  button:disabled { opacity:.4; cursor:default; }
+  .state { margin-left:auto; color:var(--dim); font-variant-numeric: tabular-nums; }
+  .state b { color:var(--text); }
+  #log { height: 300px; overflow-y:auto; display:grid; gap:6px; align-content:start; }
+  .line { padding:6px 10px; border-radius:6px; background:#1d2129; }
+  .line.agent { border-left:3px solid var(--accent); }
+  .line.caller { border-left:3px solid #7aa2f7; }
+  .line.sys { color:var(--dim); background:none; padding:2px 10px; font-size:13px; }
+  .line.sys.warn { color:var(--warn); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; font-size:14px; }
+  th, td { text-align:right; padding:4px 8px; border-bottom:1px solid var(--line); }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:500; }
+  .stats { display:flex; gap:24px; margin-bottom:8px; color:var(--dim); }
+  .stats b { color:var(--text); font-size:18px; display:block; }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Aria · voice agent test console</h1>
+    <p class="sub">Talk to the agent, interrupt it, go quiet, or cut the connection and watch the call resume.</p>
+  </div>
+
+  <div class="panel row">
+    <button id="start" class="primary">Start call</button>
+    <button id="drop" disabled title="Kill the socket without a goodbye, then reconnect to the same session">Drop connection</button>
+    <button id="hangup" disabled>Hang up</button>
+    <span class="state">session <b id="sid">–</b> · <b id="status">idle</b></span>
+  </div>
+
+  <div class="panel"><div id="log"></div></div>
+
+  <div class="panel">
+    <div class="stats">
+      <div><b id="p50">–</b>p50 voice-to-voice</div>
+      <div><b id="p95">–</b>p95</div>
+      <div><b id="turns">0</b>turns</div>
+    </div>
+    <table>
+      <thead><tr><th>turn</th><th>total</th><th>endpointing</th><th>STT</th><th>turn detect</th><th>LLM</th><th>TTS</th></tr></thead>
+      <tbody id="lat"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+const IN_RATE = 16000, OUT_RATE = 24000;
+const $ = (id) => document.getElementById(id);
+let ws, ctx, micNode, micStream, sessionId = null, playHead = 0, sources = [], hungUp = false;
+const latencies = [];
+
+function line(text, cls) {
+  const el = document.createElement("div");
+  el.className = "line " + cls;
+  el.textContent = text;
+  $("log").appendChild(el);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+function status(s) { $("status").textContent = s; }
+
+// Mic: capture at the context rate, downsample to 16 kHz PCM16, send 20 ms frames.
+const workletSrc = `
+class Mic extends AudioWorkletProcessor {
+  constructor() { super(); this.ratio = sampleRate / ${IN_RATE}; this.acc = []; this.pos = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (; this.pos < ch.length; this.pos += this.ratio) this.acc.push(ch[Math.floor(this.pos)]);
+    this.pos -= ch.length;
+    while (this.acc.length >= ${IN_RATE / 50}) {
+      const f = this.acc.splice(0, ${IN_RATE / 50});
+      const pcm = new Int16Array(f.length);
+      for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
+      this.port.postMessage(pcm.buffer, [pcm.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("mic", Mic);`;
+
+async function setupAudio() {
+  ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc], { type: "text/javascript" })));
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const src = ctx.createMediaStreamSource(micStream);
+  micNode = new AudioWorkletNode(ctx, "mic");
+  micNode.port.onmessage = (e) => { if (ws && ws.readyState === 1) ws.send(e.data); };
+  src.connect(micNode);
+}
+
+// Playback: schedule each chunk right after the previous one, so network jitter
+// does not turn into gaps. "clear" stops everything already scheduled.
+function play(buf) {
+  const pcm = new Int16Array(buf);
+  const audio = ctx.createBuffer(1, pcm.length, OUT_RATE);
+  const ch = audio.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 0x8000;
+  const node = ctx.createBufferSource();
+  node.buffer = audio;
+  node.connect(ctx.destination);
+  playHead = Math.max(playHead, ctx.currentTime + 0.05);
+  node.start(playHead);
+  playHead += audio.duration;
+  sources.push(node);
+  node.onended = () => { sources = sources.filter((s) => s !== node); };
+}
+function clearPlayback() {
+  sources.forEach((s) => { try { s.stop(); } catch {} });
+  sources = [];
+  playHead = 0;
+}
+
+function pct(values, p) {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)];
+}
+function addLatency(ev) {
+  const st = ev.stages_ms || {};
+  latencies.push(ev.voice_to_voice_ms);
+  const row = document.createElement("tr");
+  const cells = [ev.turn, ev.voice_to_voice_ms, st["endpointing wait"], st["transcription"], st["turn detection"], st["LLM inference"], st["speech synthesis"]];
+  row.innerHTML = cells.map((v) => `<td>${v ?? "–"}</td>`).join("");
+  $("lat").appendChild(row);
+  $("p50").textContent = pct(latencies, 50) + " ms";
+  $("p95").textContent = pct(latencies, 95) + " ms";
+  $("turns").textContent = latencies.length;
+}
+
+function connect() {
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws` + (sessionId ? `?session=${sessionId}` : "");
+  ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  status("connecting");
+  ws.onopen = () => status("live");
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") return play(e.data);
+    const ev = JSON.parse(e.data);
+    if (ev.type === "session") {
+      sessionId = ev.session;
+      $("sid").textContent = sessionId;
+      if (ev.resumed) line("reconnected: same session, conversation restored", "sys");
+    } else if (ev.type === "transcript" && ev.text) {
+      line(ev.text, ev.role);
+    } else if (ev.type === "clear") {
+      if (sources.length) line("interrupted: playback cleared", "sys");
+      clearPlayback();
+    } else if (ev.type === "turn_latency") {
+      addLatency(ev);
+    } else if (ev.type === "end") {
+      line(`agent ended the call (${ev.reason})`, "sys warn");
+      hungUp = true;
+    }
+  };
+  ws.onclose = () => {
+    if (hungUp) return finish();
+    status("connection lost");
+  };
+}
+
+function finish() {
+  status("ended");
+  $("start").disabled = false;
+  $("drop").disabled = $("hangup").disabled = true;
+  micStream && micStream.getTracks().forEach((t) => t.stop());
+  ctx && setTimeout(() => ctx.close(), 3000);
+  sessionId = null;
+}
+
+$("start").onclick = async () => {
+  hungUp = false;
+  $("log").innerHTML = "";
+  $("lat").innerHTML = "";
+  latencies.length = 0;
+  $("p50").textContent = $("p95").textContent = "–";
+  $("turns").textContent = "0";
+  $("start").disabled = true;
+  await setupAudio();
+  connect();
+  $("drop").disabled = $("hangup").disabled = false;
+};
+
+$("drop").onclick = () => {
+  // A browser cannot abort a socket without a close frame, so this sends an
+  // abnormal-looking close with no "bye". The server treats any close without
+  // "bye" as a dropped line, which is the path under test.
+  line("connection dropped (simulated); reconnecting in 2 s", "sys warn");
+  clearPlayback();
+  ws.onclose = null;
+  ws.close(4001, "simulated drop");
+  status("dropped");
+  setTimeout(connect, 2000);
+};
+
+$("hangup").onclick = () => {
+  hungUp = true;
+  ws.send(JSON.stringify({ type: "bye" }));
+  setTimeout(() => ws.close(), 200);
+  clearPlayback();
+};
+</script>
+</body>
+</html>

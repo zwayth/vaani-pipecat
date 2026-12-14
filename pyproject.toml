@@ -1,0 +1,40 @@
+[project]
+name = "vaani-pipecat"
+version = "0.1.0"
+description = "Real-time voice support agent on Pipecat: interruptions, silence timeouts, dropped-connection recovery and latency logging"
+readme = "README.md"
+authors = [
+    { name = "zwayth", email = "iburhanwebb@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "pipecat-ai[cartesia,deepgram,google,groq,kokoro,silero,websocket]==1.18.0",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.57.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+vaani-pipecat = "vaani_pipecat.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
