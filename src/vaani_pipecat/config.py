@@ -45,6 +45,7 @@ class Settings:
     gemini_tts_voice: str = os.environ.get("GEMINI_TTS_VOICE", "Kore")
     kokoro_voice: str = os.environ.get("KOKORO_VOICE", "af_heart")
     company: str = os.environ.get("AGENT_COMPANY", "Larkspur Home")
+    survey_org: str = os.environ.get("SURVEY_ORG", "Riverside District Health Office")
 
     in_rate: int = 16000
     out_rate: int = 24000
@@ -64,6 +65,12 @@ class Settings:
     # and how many nudges before the agent hangs up.
     silence_timeout: float = _f("SILENCE_TIMEOUT_SECS", 7.0)
     silence_max_nudges: int = _i("SILENCE_MAX_NUDGES", 2)
+
+    # Missing audio. The client streams continuously, so no frames for this long
+    # means the line, not the caller, went quiet. After line_act_secs the agent
+    # stops talking into it, and picks up again when audio returns.
+    line_gap_secs: float = _f("LINE_GAP_SECS", 0.5)
+    line_act_secs: float = _f("LINE_ACT_SECS", 1.0)
 
     # Dropped connections
     resume_grace_secs: float = _f("RESUME_GRACE_SECS", 30.0)

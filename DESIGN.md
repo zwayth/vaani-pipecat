@@ -7,11 +7,15 @@ These notes cover how the agent is put together, the decisions behind it, and th
 One WebSocket connection runs one Pipecat pipeline:
 
 ```
-caller ─► input ─► STT ─► user turn aggregator ─► LLM ─► reply capture ─► TTS ─► output ─┐
-                          (VAD, turn strategies,                                         │
-                           idle detection)                                               ▼
-                                      assistant aggregator ◄─ [drop injector] ◄─ playback capture
+caller ─► input ─► line monitor ─► STT ─► user turn aggregator ─► [interview director] ─► LLM ─┐
+                                          (VAD, turn strategies,                              │
+                                           idle detection)                                    ▼
+caller ◄─ output ◄─ TTS ◄─ reply capture ◄─────────────────────────────── [question appender] ◄┘
+            │
+            └─► playback capture ─► [drop injector] ─► assistant aggregator
 ```
+
+The bracketed stages are only there when they're needed: the interview stages on survey calls, the drop injector when fault injection is on.
 
 A **call** is not a connection. A call is a session (`sessions.py`) that can outlive several connections. That split drives the rest of the design. The pipeline is disposable and is rebuilt on every connection. Everything that has to survive a drop lives in the session:
 - the conversation so far
@@ -124,7 +128,32 @@ Two failures came from the LLM, not the pipeline:
 - **Phantom tool calls from gpt-oss.** Given a system message *after* the conversation had started (the first version of the resume note), it tried to answer through a tool call that didn't exist, and the request failed. The same failure also showed up occasionally on ordinary turns. Resume notes now go in as user-role messages marked as call events, and the default model is Qwen with reasoning off. Its first token arrived in about 160 ms with no failures in testing, against 570–810 ms for gpt-oss.
 - **Reasoning tokens.** On a call, everything a reasoning model thinks before its first token is latency, so reasoning effort is a setting, and it's off by default.
 
+**The survey's questions belong to code, not the model.** The questionnaire is state (`survey.py`), not a script: each question is open, answered or declined, and the next one is the first open question whose condition holds. The LLM writes only the short acknowledgement before the question, and the question text is appended after it unchanged (`interview.py`). For a survey that matters beyond tidiness, because a reworded question can lead the answer. Each asked question is still checked against the spoken text and logged as `verbatim: true/false`, so a regression would show up in the call summary.
+
+**Answer extraction runs before the reply, not alongside it.** Running it in parallel would hide its 200 to 300 ms. But then the director would pick the next question before knowing what the caller just answered, and would ask something they had already covered. Correct order wins over 250 ms here. The extractor has a 3 s timeout, and if it fails the turn goes ahead with the state it already had.
+
+**Missing audio is detected from frame arrival, not from audio level.** Silence and a dead line are the same to VAD and STT. They differ only in whether frames arrive. That depends on the client sending silence rather than nothing, which phone media streams do and the browser client and test caller also do. Thresholds are 0.5 s to flag a gap (a few lost packets shouldn't count) and 1 s before the agent stops talking. Both are settings.
+
 A failed LLM call is also handled on the line itself. The agent says a short "sorry, could you say that again" instead of leaving dead air, at most once every 10 s.
+
+### 7. Callers who answer the question you were saving for later
+
+The first version of the survey put the next question in the system instruction, marked "ask exactly as written", and let the model say it. The extraction was right every time. In the call log, though, one reply asked whether there were children under five when the caller had said so a turn earlier. Other replies asked the question twice, or closed with only "Thanks." with no goodbye.
+
+The instruction was correct each time, so it wasn't a state bug. The model had followed the conversation instead of the instruction. Wording the prompt harder would have made this rarer, not impossible. So the model stopped owning question text. It writes the acknowledgement, and code adds the question, the closing line, or the polite exit if the caller declines. If the model asks the question anyway, the appender sees the question is already there and doesn't add it again.
+
+The extraction prompt needed one change. With "do not guess" alone, it ignored answers the caller gave in passing ("two hours by bus, and the fare is expensive" answered the travel question but not the barrier question). Saying that callers often answer later questions early fixed that, and a check on a non-answer ("sorry, who is this?") still extracted nothing.
+
+### 8. A quiet caller and a broken line sound the same
+
+To the pipeline both look like silence, so before this the agent handled a 3 s audio dropout as a caller who had stopped talking. It kept talking into the gap, and the caller lost that part of the answer. If the dropout fell in a quiet spell, it counted toward the "are you still there?" timer.
+
+The difference is whether frames arrive at all, so the line monitor sits right after the input transport and watches arrival times. What to do about a gap depends on who was speaking when it started:
+- **Agent:** stop after 1 s, keep what was cut off (using the same reply capture as the reconnect path), and when audio returns, say the line broke up and repeat it.
+- **Caller:** let them finish, but tell the model their words may be missing, so it asks them to repeat instead of answering half a sentence.
+- **Nobody:** the silence timer looks at how much of its window was gap. If it was more than half a second, it waits for audio to return and starts the window again.
+
+The silence timer was the subtle part. Pipecat's idle event fires once per agent turn, so a check-in skipped during a gap wouldn't come back by itself. The deferred check-in runs on its own timer and is dropped if either side speaks before it fires.
 
 ## What I would do next
 
@@ -133,4 +162,6 @@ A failed LLM call is also handled on the line itself. The agent says a short "so
 - **Turn-completion model**, to reduce false endpoints without a longer timeout.
 - **Shared session store and sticky routing**, for more than one instance.
 - **Metrics export.** The per-call JSONL is enough for a report, but production wants histograms in Prometheus or traces in OpenTelemetry (Pipecat supports tracing).
+- **Multilingual extraction.** The extractor works on transcripts, so it inherits STT quality. For low-resource languages I'd test extraction on real transcripts per language before trusting the "answered ahead" path, and fall back to asking the question when confidence is low.
+- **Packet-loss signals from the transport.** The line monitor sees only arrival gaps. A telephony or WebRTC transport also reports jitter and loss, which would catch a line that is degrading before it cuts out.
 - **A telephony transport.** The pipeline is transport-agnostic; a phone number is a serializer change and a webhook.

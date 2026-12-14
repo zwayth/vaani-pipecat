@@ -14,6 +14,7 @@ purpose, suspended (resumable) if the line dropped.
 """
 
 import asyncio
+import time
 
 from fastapi import WebSocket
 from loguru import logger
@@ -37,11 +38,13 @@ from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPI
 
 from . import persona, providers
 from .config import Settings
+from .interview import InterviewDirector, QuestionAppender, asked_verbatim, groq_extractor
 from .metrics import CallLog, InterruptionObserver
-from .processors import DropInjector, PlaybackCapture, ReplyCapture, ReplyState
+from .processors import DropInjector, LineMonitor, PlaybackCapture, ReplyCapture, ReplyState
 from .protocol import CallSerializer
 from .sessions import Session, SessionStore
 from .silence import SilencePolicy
+from .survey import clinic_access_survey
 
 
 def _message_text(message) -> str:
@@ -62,6 +65,7 @@ async def run_call(ws: WebSocket, store: SessionStore, session: Session, resumed
     log = CallLog(cfg.log_dir, session.id)
     serializer = CallSerializer(cfg.in_rate, cfg.out_rate)
     ended_by_agent = asyncio.Event()
+    end_reason = "silence_timeout"
 
     transport = FastAPIWebsocketTransport(
         websocket=ws,
@@ -76,7 +80,12 @@ async def run_call(ws: WebSocket, store: SessionStore, session: Session, resumed
     )
 
     stt = providers.make_stt(cfg)
-    llm = providers.make_llm(cfg, persona.SYSTEM_PROMPT.format(company=cfg.company))
+    survey_call = session.agent == "survey"
+    if survey_call and session.survey is None:
+        session.survey = clinic_access_survey()
+    base_prompt = (persona.SURVEY_PROMPT.format(org=cfg.survey_org) if survey_call
+                   else persona.SYSTEM_PROMPT.format(company=cfg.company))
+    llm = providers.make_llm(cfg, base_prompt)
     tts = providers.make_tts(cfg)
 
     context = LLMContext(list(session.messages) if resumed else [])
@@ -98,7 +107,57 @@ async def run_call(ws: WebSocket, store: SessionStore, session: Session, resumed
         log.event("fault_injected", reply=cfg.fault_drop_turn, after_ms=cfg.fault_drop_after_ms)
         await ws.close(code=4000, reason="simulated network drop")
 
-    stages = [transport.input(), stt, user_agg, llm, ReplyCapture(reply), tts, transport.output(), PlaybackCapture(reply)]
+    # Line state, shared by the monitor's callbacks and the silence handler.
+    caller_turn_active = False
+    caller_turns = agent_turns = 0
+    gap = {"agent_cut": None, "caller_cut": False}
+
+    async def on_gap_start(elapsed: float):
+        gap["caller_cut"] = caller_turn_active
+        await send({"type": "line", "state": "gap"})
+
+    async def on_gap_long(elapsed: float):
+        # Talking into a dead line only means the caller misses it. Stop, and
+        # remember what was cut so it can be repeated when audio returns.
+        if reply.agent_speaking:
+            gap["agent_cut"] = reply.cut_off() or ("", "")
+            await line.broadcast_interruption()
+
+    async def on_gap_end(duration: float, was_long: bool):
+        cut, caller_cut = gap["agent_cut"], gap["caller_cut"]
+        gap["agent_cut"], gap["caller_cut"] = None, False
+        during = "agent" if cut is not None else "caller" if caller_cut else "nobody"
+        log.event("line_gap", duration_ms=round(duration * 1000), during=during, agent_paused=cut is not None)
+        await send({"type": "line", "state": "ok", "gap_ms": round(duration * 1000)})
+        if not was_long:
+            return
+        if cut is not None:
+            intended, heard = cut
+            note = persona.GAP_MID_REPLY.format(secs=duration, intended=intended or "(a short reply)", heard=heard or "nothing")
+            await worker.queue_frame(LLMMessagesAppendFrame([{"role": "user", "content": note}], run_llm=True))
+        elif caller_cut:
+            note = persona.GAP_WHILE_CALLER_SPOKE.format(secs=duration)
+            await worker.queue_frame(LLMMessagesAppendFrame([{"role": "user", "content": note}], run_llm=False))
+
+    line = LineMonitor(cfg.line_gap_secs, cfg.line_act_secs, on_gap_start, on_gap_long, on_gap_end)
+
+    director = None
+    if survey_call:
+        async def on_answers(changed: list[str], extract_ms: float | None):
+            survey = session.survey
+            ahead = [q for q in changed if q in survey.answered_ahead]
+            log.event("answers", changed={q: survey.answers.get(q, "declined") for q in changed},
+                      ahead=ahead, extract_ms=extract_ms)
+            log.write_json("answers", survey.to_dict())
+            if changed:
+                await send({"type": "survey", "answers": survey.answers, "ahead": ahead})
+
+        director = InterviewDirector(session.survey, groq_extractor(cfg.groq_key, cfg.llm_model), base_prompt, on_answers)
+
+    middle = [user_agg, llm]
+    if director:
+        middle = [user_agg, director, llm, QuestionAppender(director, persona.SURVEY_CLOSING, persona.SURVEY_DECLINED)]
+    stages = [transport.input(), line, stt, *middle, ReplyCapture(reply), tts, transport.output(), PlaybackCapture(reply)]
     if cfg.fault_drop_turn > 0 and session.connections == 1:
         stages.append(DropInjector(cfg.fault_drop_turn, cfg.fault_drop_after_ms, drop_connection))
     stages.append(assistant_agg)
@@ -155,40 +214,87 @@ async def run_call(ws: WebSocket, store: SessionStore, session: Session, resumed
     # ---- silence -----------------------------------------------------------------------
     silence = SilencePolicy(persona.SILENCE_NUDGES, persona.SILENCE_GOODBYE, cfg.silence_max_nudges)
 
-    @user_agg.event_handler("on_user_turn_idle")
-    async def on_user_turn_idle(_aggregator):
+    async def handle_silence():
+        nonlocal end_reason
         action = silence.on_silence()
         log.event("silence", action=action.kind, count=action.count, after_secs=cfg.silence_timeout)
         if action.kind == "nudge":
             await worker.queue_frame(TTSSpeakFrame(action.text, append_to_context=True))
             return
+        end_reason = "silence_timeout"
         ended_by_agent.set()
         await send({"type": "end", "reason": "silence"})
         await worker.queue_frames([TTSSpeakFrame(action.text, append_to_context=True), EndFrame()])
 
+    deferred: list[asyncio.Task] = []
+
+    @user_agg.event_handler("on_user_turn_idle")
+    async def on_user_turn_idle(_aggregator):
+        # If the line was down for part of the quiet spell, the caller may not
+        # have been quiet at all. Restart the silence window once audio is back.
+        lost = line.gap_seconds_since(time.monotonic() - cfg.silence_timeout)
+        if not line.in_gap and lost < 0.5:
+            await handle_silence()
+            return
+        log.event("silence_deferred", line_gap_secs=round(lost, 1))
+        mark = (caller_turns, agent_turns)
+
+        async def later():
+            while line.in_gap:
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(cfg.silence_timeout)
+            if (caller_turns, agent_turns) == mark and not reply.agent_speaking:
+                await handle_silence()
+
+        deferred.append(asyncio.create_task(later()))
+
     @user_agg.event_handler("on_user_turn_started")
     async def on_user_turn_started(_aggregator, _strategy):
+        nonlocal caller_turn_active, caller_turns
+        caller_turn_active = True
+        caller_turns += 1
         silence.on_caller_spoke()
 
     # ---- transcripts -------------------------------------------------------------------
     @user_agg.event_handler("on_user_turn_stopped")
     async def on_user_turn_stopped(_aggregator, _strategy, message):
+        nonlocal caller_turn_active
+        caller_turn_active = False
         if text := _message_text(message):
             await send({"type": "transcript", "role": "caller", "text": text})
 
     @assistant_agg.event_handler("on_assistant_turn_stopped")
     async def on_assistant_turn_stopped(_aggregator, message):
+        nonlocal agent_turns, end_reason
+        agent_turns += 1
+        text = _message_text(message)
         # Sent even when empty (a reply dropped before it was spoken): clients use
         # it as the end of the agent's turn.
-        await send({"type": "transcript", "role": "agent", "text": _message_text(message)})
+        await send({"type": "transcript", "role": "agent", "text": text})
+        if not (director and text):
+            return
+        if director.due:
+            # Neutrality check: survey questions must be asked as written.
+            log.event("question", id=director.due.id, verbatim=asked_verbatim(text, director.due))
+        elif director.survey.complete and not ended_by_agent.is_set():
+            end_reason = "interview_declined" if director.survey.consent_refused else "interview_complete"
+            ended_by_agent.set()
+            await send({"type": "end", "reason": end_reason})
+            await worker.queue_frame(EndFrame())
 
     # ---- connection lifecycle ----------------------------------------------------------
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
-        await send({"type": "session", "session": session.id, "resumed": resumed})
+        await send({"type": "session", "session": session.id, "resumed": resumed, "agent": session.agent})
         if not resumed:
-            log.event("call_start")
-            await worker.queue_frame(TTSSpeakFrame(persona.GREETING.format(company=cfg.company), append_to_context=True))
+            log.event("call_start", agent=session.agent)
+            if survey_call:
+                session.survey.mark_asked("consent")
+                director.due = session.survey.by_id("consent")
+                greeting = persona.SURVEY_GREETING.format(org=cfg.survey_org)
+            else:
+                greeting = persona.GREETING.format(company=cfg.company)
+            await worker.queue_frame(TTSSpeakFrame(greeting, append_to_context=True))
             return
         gap_ms = round(session.resume_gap_secs * 1000) if session.resume_gap_secs is not None else None
         log.event("resume", connection=session.connections, gap_ms=gap_ms, superseded=session.superseded,
@@ -203,12 +309,16 @@ async def run_call(ws: WebSocket, store: SessionStore, session: Session, resumed
     runner = PipelineRunner(handle_sigint=False)
     await runner.add_workers(worker)
     await runner.run()
+    for task in deferred:
+        task.cancel()
 
     messages = context.get_messages()
     if serializer.caller_said_bye or ended_by_agent.is_set():
-        reason = "caller_hung_up" if serializer.caller_said_bye else "silence_timeout"
+        reason = "caller_hung_up" if serializer.caller_said_bye else end_reason
         log.event("call_end", reason=reason)
         store.end(session, messages)
+        if session.survey:
+            log.write_json("answers", session.survey.to_dict())
         log.summarise(reason)
     else:
         cut = reply.cut_off()

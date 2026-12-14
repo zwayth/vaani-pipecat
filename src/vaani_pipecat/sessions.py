@@ -16,6 +16,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from .survey import Questionnaire
+
 
 class State(StrEnum):
     LIVE = "live"
@@ -26,6 +28,9 @@ class State(StrEnum):
 @dataclass
 class Session:
     id: str
+    agent: str = "support"
+    # Interview progress, for survey calls. Lives here so it survives a dropped line.
+    survey: Questionnaire | None = None
     created_at: float = field(default_factory=time.time)
     state: State = State.LIVE
     messages: list[dict] = field(default_factory=list)

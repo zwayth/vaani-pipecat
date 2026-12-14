@@ -9,6 +9,9 @@ It behaves like a phone: a continuous 20 ms audio stream (silence unless it is
     uv run python client/caller.py drop          # caller's network dies mid-reply, reconnects
     uv run python client/caller.py stall         # half-open connection, redial before the server notices
     uv run python client/caller.py server_drop   # server started with FAULT_DROP_TURN=2
+    uv run python client/caller.py line_gap      # caller's audio stops for 2.5 s while the agent talks
+    uv run python client/caller.py quiet_gap     # line drops for 4 s while the caller is quiet
+    uv run python client/caller.py survey        # structured interview, answers given ahead of time
 
 Each run prints the transcript and latencies, and writes a mixed recording and a
 JSON report to logs/caller/.
@@ -62,8 +65,10 @@ def speech(text: str) -> np.ndarray:
 
 
 class Caller:
-    def __init__(self, url: str):
+    def __init__(self, url: str, agent: str = "support"):
         self.url = url
+        self.agent = agent
+        self.mic_open = True
         self.session: str | None = None
         self.ws = None
         self.t0 = time.monotonic()
@@ -89,7 +94,7 @@ class Caller:
 
     # ---- connection -----------------------------------------------------------------
     async def connect(self) -> None:
-        url = self.url + (f"?session={self.session}" if self.session else "")
+        url = self.url + (f"?session={self.session}" if self.session else f"?agent={self.agent}")
         self.ws = await websockets.connect(url, max_size=None, ping_interval=None)
         self.closed.clear()
         self.close_reason = None
@@ -143,6 +148,12 @@ class Caller:
                     print(f"  {ev['role']:>6}: {ev['text']}")
                 elif kind == "turn_latency":
                     self.server_latency_ms.append(ev["voice_to_voice_ms"])
+                elif kind == "line":
+                    print(f"  [{t:6.2f}s] server: line {ev['state']}" + (f" (gap {ev['gap_ms']} ms)" if "gap_ms" in ev else ""))
+                elif kind == "survey":
+                    print(f"  [{t:6.2f}s] answers: {ev['answers']}" + (f"  answered ahead: {ev['ahead']}" if ev["ahead"] else ""))
+                elif kind == "end":
+                    print(f"  [{t:6.2f}s] agent is ending the call ({ev['reason']})")
                 elif kind == "clear" and self.agent_talking(0.3):
                     print(f"  [{t:6.2f}s] agent interrupted, playback cleared")
         except websockets.ConnectionClosed as e:
@@ -164,7 +175,8 @@ class Caller:
             else:
                 frame = silence
             self._rec_caller.append((self.now(), frame))
-            await self.ws.send(frame.tobytes())
+            if self.mic_open:  # closed: frames are lost on the way, as on a bad line
+                await self.ws.send(frame.tobytes())
             n += 1
             lag = time.monotonic() - (start + n * 0.02)
             if lag > 0.1:
@@ -289,6 +301,11 @@ LINES = {
     "thanks_bye": "Okay, thanks. That's all, bye.",
     "lamp_with_id": "My table lamp hasn't arrived. The order ID is four eight two nine one seven.",
     "after_resume": "Okay. No, that's all, thanks. Bye.",
+    "survey_consent": "Yes, that's fine.",
+    "survey_town": "I live in Kisangani. It's me, my wife and our three children, and two of them are under five.",
+    "survey_vaccines": "Yes, they've had all of them.",
+    "survey_clinic": "About two hours by bus, and the fare is expensive, so we don't go very often.",
+    "survey_extra": "No, I think that's everything.",
 }
 
 
@@ -370,8 +387,57 @@ async def scenario_server_drop(c: Caller):
     await c.hang_up()
 
 
+async def scenario_line_gap(c: Caller):
+    """The caller's audio stops arriving for 2.5 s while the agent is talking (the
+    socket stays up). The agent should stop, then repeat what was lost."""
+    await c.connect()
+    await c.wait_agent_done()
+    await c.say(LINES["policy"], wait_reply=False)
+    await c.wait_agent_speaking_for(0.8)
+    print(f"  [{c.now():6.2f}s] caller's audio stops arriving (line breaks up)")
+    turns = c.agent_turns
+    c.mic_open = False
+    await asyncio.sleep(2.5)
+    c.mic_open = True
+    print(f"  [{c.now():6.2f}s] caller's audio is back")
+    await c.wait_agent_done(after=turns + 1)
+    await c.say(LINES["thanks_bye"])
+    await c.hang_up()
+
+
+async def scenario_quiet_gap(c: Caller):
+    """The line drops for 4 s while nobody is talking. Those seconds should not
+    count as the caller being silent, so the check-in comes later than usual."""
+    await c.connect()
+    await c.wait_agent_done()
+    done = c.now()
+    await asyncio.sleep(3)
+    print(f"  [{c.now():6.2f}s] caller's audio stops arriving")
+    c.mic_open = False
+    await asyncio.sleep(4)
+    c.mic_open = True
+    print(f"  [{c.now():6.2f}s] caller's audio is back")
+    turns = c.agent_turns
+    await c.wait_agent_done(after=turns, timeout=30)
+    print(f"  [{c.now():6.2f}s] check-in came {c.now() - done:.1f}s after the agent finished (7 s without the gap)")
+    await c.hang_up()
+
+
+async def scenario_survey(c: Caller):
+    """Structured interview where one answer covers several questions."""
+    c.agent = "survey"
+    await c.connect()
+    await c.wait_agent_done()
+    for key in ("survey_consent", "survey_town", "survey_vaccines", "survey_clinic", "survey_extra"):
+        await c.say(LINES[key])
+        if c.closed.is_set():
+            break
+    await asyncio.wait_for(c.closed.wait(), timeout=30)
+
+
 SCENARIOS = {"happy": scenario_happy, "barge_in": scenario_barge_in, "silence": scenario_silence,
-             "drop": scenario_drop, "stall": scenario_stall, "server_drop": scenario_server_drop}
+             "drop": scenario_drop, "stall": scenario_stall, "server_drop": scenario_server_drop,
+             "line_gap": scenario_line_gap, "quiet_gap": scenario_quiet_gap, "survey": scenario_survey}
 
 
 async def main() -> None:

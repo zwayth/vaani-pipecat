@@ -47,6 +47,10 @@ class CallLog:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
 
+    def write_json(self, suffix: str, data: dict) -> None:
+        path = self._dir / f"{self.session_id}.{suffix}.json"
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
     def rows(self) -> list[dict]:
         if not self.path.exists():
             return []
@@ -69,6 +73,9 @@ class CallLog:
             "false_endpoints": sum(r["event"] == "false_endpoint" for r in rows),
             "silence_nudges": sum(r["event"] == "silence" and r["action"] == "nudge" for r in rows),
             "errors": sum(r["event"] == "error" for r in rows),
+            "line_gaps": sum(r["event"] == "line_gap" for r in rows),
+            "answered_ahead": sum(len(r.get("ahead", [])) for r in rows if r["event"] == "answers"),
+            "questions_reworded": sum(r["event"] == "question" and not r["verbatim"] for r in rows),
             "drops": sum(r["event"] == "drop" for r in rows),
             "resumes": sum(r["event"] == "resume" for r in rows),
         }

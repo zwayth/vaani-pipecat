@@ -1,8 +1,10 @@
 # vaani-pipecat
 
-A real-time voice support agent built on [Pipecat](https://github.com/pipecat-ai/pipecat), focused on the parts of a voice call that break in practice: callers talking over the agent, callers going quiet, and connections dropping mid-sentence. Every call is logged with per-turn latency broken down by stage.
+A real-time voice agent built on [Pipecat](https://github.com/pipecat-ai/pipecat), focused on the parts of a voice call that break in practice: callers talking over the agent, callers going quiet, callers answering questions out of order, audio cutting out, and connections dropping mid-sentence. Every call is logged with per-turn latency broken down by stage.
 
-The agent is Aria, a support agent for a fictional home decor store. She can check an order, handle a delay, issue a delivery-fee refund and explain returns.
+There are two agents on the same pipeline, picked per call with `?agent=`:
+- **support** (default): Aria, a support agent for a fictional home decor store. She can check an order, handle a delay, issue a delivery-fee refund and explain returns.
+- **survey**: Aria as an interviewer running a short, fictional health-access questionnaire. Questions are asked word for word, in order, and answers given early are recorded and not asked again.
 
 ```
 caller ─► WebSocket ─► STT ─► turn-taking ─► LLM ─► TTS ─► WebSocket ─► caller
@@ -16,6 +18,8 @@ caller ─► WebSocket ─► STT ─► turn-taking ─► LLM ─► TTS ─�
 |---|---|
 | **Interruptions** | The caller can talk over the agent. The server stops sending audio and tells the client to flush what it has buffered (`{"type": "clear"}`), then answers what the caller said instead of finishing its old sentence. With a streaming STT, barge-in needs at least 2 real words, so "mm-hmm" and coughs don't cut the agent off. |
 | **Silence** | If the caller says nothing for 7 s after the agent finishes, the agent checks in, then checks in again, then says goodbye and ends the call. Speech resets the count. |
+| **Out-of-order answers** (survey) | After each caller turn, a separate fast LLM call extracts answers to *any* open question, not just the one asked. Asked where they live, a caller who says "Kisangani, it's me, my wife and three kids, two under five" has answered three questions, and the next one asked is the follow-up about the children. The next question is chosen in plain code (order, skip logic, refusals, corrections) and appended to the reply word for word, so the model never rewords it. Answers are kept in the session, so they survive a dropped connection, and written to `logs/calls/<id>.answers.json`. |
+| **Audio cutting out** | The client streams audio continuously, silence included, so a quiet caller still sends frames and a bad line sends none. After 0.5 s with no frames the call is marked as having a line gap. If the agent is talking and the gap passes 1 s, it stops instead of talking into a dead line, and when audio returns it says the line broke up and repeats what was lost. If the caller was mid-sentence, the agent is told their words may be missing. If nobody was talking, the gap doesn't count as the caller being silent, so they don't get a "are you still there?" for a gap they couldn't help. |
 | **Dropped connections** | A connection that closes without the client's `bye` is a drop, not a hang-up. The session is held for 30 s. Reconnecting with `?session=<id>` restores the conversation, including the reply the agent was in the middle of: it says the line cut out and finishes the point without repeating what the caller already heard. A half-open connection (network gone, no reset) is detected by WebSocket pings, and a redial that arrives before the server notices takes over the old session. |
 | **Latency logging** | Every caller turn logs voice-to-voice time (end of caller speech to first agent audio) with a per-stage breakdown: endpointing, STT, turn detection, LLM, TTS. Each call gets a JSONL event log and a summary with p50/p95. A report command aggregates across calls. |
 | **Fault injection** | `FAULT_DROP_TURN=N` makes the server kill the socket partway through the agent's Nth reply, so the recovery path can be exercised on demand. The test caller can also drop its own network, either abruptly or as a half-open connection. |
@@ -56,6 +60,9 @@ uv run python client/caller.py silence
 uv run python client/caller.py drop            # caller's network dies mid-reply, redials
 uv run python client/caller.py stall           # half-open connection, redial before the server notices
 uv run python client/caller.py server_drop     # server started with FAULT_DROP_TURN=2
+uv run python client/caller.py line_gap        # caller's audio stops for 2.5 s while the agent talks
+uv run python client/caller.py quiet_gap       # caller's audio stops for 4 s while nobody talks
+uv run python client/caller.py survey          # interview where one answer covers three questions
 uv run python -m vaani_pipecat.report          # latency across all logged calls
 ```
 
@@ -78,6 +85,8 @@ From the scripted calls above, run locally on a 6-core laptop. Turns are the cal
 - **Barge-in:** the client's audio was cleared 391 ms after the caller started talking over the agent. Most of that is the 200 ms of speech that voice activity detection needs before it believes it.
 - **Reconnects:** after a server-side drop, the caller was back and resumed within about 1 s.
 - **Cross-check:** the client and server measurements of voice-to-voice agreed within 30 ms on most turns, and within 90 ms on all of them.
+- **Survey:** answer extraction took 235 to 313 ms per turn, which is added to every survey turn because it runs before the reply. Survey turns came in at 1.5 to 2.1 s voice-to-voice. In the scripted interview, one answer filled three questions, the agent skipped the two it no longer needed, and all four questions it asked were word for word.
+- **Line gaps:** with the caller's audio cut for 2.5 s mid-reply, the gap was flagged 0.5 s after the last frame and the agent stopped talking about 1 s after it. When audio came back, it said the line had cut out and gave the answer again. With a 4 s gap during a quiet spell, the silence check-in moved back until 7 s after audio returned.
 
 ## Layout
 
@@ -87,12 +96,14 @@ src/vaani_pipecat/
   bot.py         one connection's pipeline and its event handlers
   sessions.py    session store: suspend on drop, resume, supersede, expire
   providers.py   STT / LLM / TTS selection and the matching turn strategies
-  processors.py  reply capture (for mid-reply resume) and the drop injector
+  processors.py  reply capture (for mid-reply resume), line monitor, drop injector
+  survey.py      questionnaire: questions, skip logic, answers, refusals
+  interview.py   interview director (answer extraction) and question appender
   protocol.py    wire format: PCM16 audio + JSON control events
   silence.py     escalating silence policy
   metrics.py     per-call event log, interruption timing, call summary
   report.py      latency report across calls
-  persona.py     prompt, greeting, nudges, resume notes
+  persona.py     prompts, greetings, nudges, resume and line-gap notes
 client/caller.py scripted test caller
 static/          browser test console
 tests/           pytest

@@ -2,7 +2,8 @@
 
     GET  /            browser test client (static/index.html)
     GET  /health      liveness, and whether provider keys are configured
-    WS   /ws          a call; pass ?session=<id> to resume a dropped one
+    WS   /ws          a call; ?agent=support|survey picks the agent for a new call,
+                      ?session=<id> resumes a dropped one
 
 Run:  uv run python -m vaani_pipecat.server
 """
@@ -64,12 +65,17 @@ async def health():
 
 
 @app.websocket("/ws")
-async def call(ws: WebSocket, session: str | None = None):
+async def call(ws: WebSocket, session: str | None = None, agent: str = "support"):
     await ws.accept()
+    if agent not in ("support", "survey"):
+        await ws.close(code=1008, reason="unknown agent")
+        return
     if settings.missing_keys():
         await ws.close(code=1011, reason="server not configured")
         return
     current, resumed = await store.claim(session)
+    if not resumed:
+        current.agent = agent
     if session and not resumed:
         logger.info(f"session {session} unknown or expired; starting a new call {current.id}")
     try:
